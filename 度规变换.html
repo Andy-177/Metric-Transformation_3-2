@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>✅ 无限斜坐标系 + 黎曼度规 + 移动路径（最终版）</title>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.137.5/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.137.5/examples/js/controls/OrbitControls.js"></script>
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; }
+        body { display:flex; flex-direction:column; height:100vh; background:#111; color:white; overflow:hidden; }
+        
+        #toolbar {
+            padding:10px;
+            background:#222;
+            text-align:center;
+            display:flex;
+            align-items:center;
+            justify-content:center;
+            gap:12px;
+        }
+
+        #toolbar button {
+            padding:8px 12px;
+            background:#09f;
+            color:white;
+            border:none;
+            border-radius:5px;
+            cursor:pointer;
+        }
+        #toolbar button:hover { background:#0cf; }
+
+        .toggle-container {
+            display:flex;
+            align-items:center;
+            gap:6px;
+            font-size:14px;
+        }
+        .toggle-switch {
+            width:46px;
+            height:24px;
+            background:#444;
+            border-radius:12px;
+            position:relative;
+            cursor:pointer;
+            transition:0.2s;
+        }
+        .toggle-switch::before {
+            content:"";
+            position:absolute;
+            width:20px; height:20px;
+            background:white;
+            border-radius:50%;
+            top:2px; left:2px;
+            transition:0.2s;
+        }
+        .toggle-switch.on {
+            background:#e33;
+        }
+        .toggle-switch.on::before {
+            left:24px;
+        }
+
+        #clearPath {
+            background:#2a2;
+        }
+        #clearPath:hover {
+            background:#3c3;
+        }
+
+        #goOrigin {
+            background:#f91;
+        }
+        #goOrigin:hover {
+            background:#fc4;
+        }
+
+        #main { display:flex; flex:1; }
+        #panel2d { width:50%; height:100%; border-right:2px solid #444; }
+        #canvas2d { width:100%; height:100%; display:block; }
+        #panel3d { width:50%; height:100%; }
+    </style>
+</head>
+<body>
+    <div id="toolbar">
+        <button onclick="setShape(0)">指数山</button>
+        <button onclick="setShape(1)">圆锥</button>
+        <button onclick="setShape(2)">波浪</button>
+        <button onclick="setShape(3)">马鞍面</button>
+
+        <div class="toggle-container">
+            <span>绘制移动路径</span>
+            <div id="pathToggle" class="toggle-switch"></div>
+        </div>
+
+        <button id="clearPath">清除路径</button>
+        <button id="goOrigin" onclick="goToOrigin()">回到原点</button>
+    </div>
+
+    <div id="main">
+        <div id="panel2d"><canvas id="canvas2d"></canvas></div>
+        <div id="panel3d"></div>
+    </div>
+
+    <script>
+        // ============================
+        // 曲面 z = f(x,y)
+        // ============================
+        let currentShape = 0;
+        const shapes = [
+            (x,y)=>Math.exp(-(x*x+y*y))*4,
+            (x,y)=>Math.sqrt(x*x+y*y+1e-6),
+            (x,y)=>Math.sin(x*2)*2,
+            (x,y)=>x*y*0.6
+        ];
+
+        const dfx = [
+            (x,y)=>-2*x*Math.exp(-(x*x+y*y))*4,
+            (x,y)=>x/Math.sqrt(x*x+y*y+1e-6),
+            (x,y)=>2*Math.cos(x*2)*2,
+            (x,y)=>y*0.6
+        ];
+
+        const dfy = [
+            (x,y)=>-2*y*Math.exp(-(x*x+y*y))*4,
+            (x,y)=>y/Math.sqrt(x*x+y*y+1e-6),
+            (x,y)=>0,
+            (x,y)=>x*0.6
+        ];
+
+        function getZ(x,y) { return shapes[currentShape](x,y); }
+        function getDFx(x,y) { return dfx[currentShape](x,y); }
+        function getDFy(x,y) { return dfy[currentShape](x,y); }
+
+        // ============================
+        // 第一基本形式 E F G
+        // ============================
+        function getEG_F(x,y) {
+            let fx = getDFx(x,y);
+            let fy = getDFy(x,y);
+            let E = 1 + fx*fx;
+            let G = 1 + fy*fy;
+            let F = fx * fy;
+            return {E, G, F};
+        }
+
+        function getTheta(x,y) {
+            let {E,G,F} = getEG_F(x,y);
+            let cosT = F / Math.sqrt(E*G + 1e-12);
+            cosT = Math.max(-1, Math.min(1, cosT));
+            return Math.acos(cosT);
+        }
+
+        // ============================
+        // 度规弧长
+        // ============================
+        let scale = 180;
+
+        function metricX(x) {
+            let sum=0, dx=0.02;
+            let steps=Math.abs(x/dx)|0, sign=Math.sign(x);
+            for(let i=0;i<steps;i++){
+                let u = i*dx*sign;
+                let fx = getDFx(u,0);
+                sum += Math.sqrt(1+fx*fx)*dx;
+            }
+            return sum*sign;
+        }
+
+        function metricY(y) {
+            let sum=0, dy=0.02;
+            let steps=Math.abs(y/dy)|0, sign=Math.sign(y);
+            for(let i=0;i<steps;i++){
+                let v = i*dy*sign;
+                let fy = getDFy(0,v);
+                sum += Math.sqrt(1+fy*fy)*dy;
+            }
+            return sum*sign;
+        }
+
+        // ============================
+        // 路径记录（最终逻辑）
+        // ============================
+        let recordPath = false;
+        let pathPoints = [];
+
+        function clearPath() {
+            pathPoints = [];
+        }
+
+        const pathToggle = document.getElementById('pathToggle');
+        pathToggle.addEventListener('click', () => {
+            recordPath = !recordPath;
+            pathToggle.classList.toggle('on');
+            
+            // 【核心修改】开启时自动清空之前的路径
+            if (recordPath) {
+                clearPath();
+            }
+        });
+
+        document.getElementById('clearPath').addEventListener('click', clearPath);
+
+        // ============================
+        // 回到原点
+        // ============================
+        function goToOrigin() {
+            mx = 0;
+            my = 0;
+        }
+
+        // ============================
+        // 2D 画布
+        // ============================
+        const canvas = document.getElementById('canvas2d');
+        const ctx = canvas.getContext('2d');
+        let w,h,cx,cy, mx=0, my=0;
+
+        // 支持 WASD + 方向键
+        const keys = {
+            w:false,a:false,s:false,d:false,
+            up:false,down:false,left:false,right:false
+        };
+        const moveSpeed=0.12;
+
+        document.addEventListener('keydown',e=>{
+            switch(e.key){
+                case 'w': keys.w=true; break;
+                case 's': keys.s=true; break;
+                case 'a': keys.a=true; break;
+                case 'd': keys.d=true; break;
+                case 'ArrowUp': keys.up=true; break;
+                case 'ArrowDown': keys.down=true; break;
+                case 'ArrowLeft': keys.left=true; break;
+                case 'ArrowRight': keys.right=true; break;
+            }
+        });
+        document.addEventListener('keyup',e=>{
+            switch(e.key){
+                case 'w': keys.w=false; break;
+                case 's': keys.s=false; break;
+                case 'a': keys.a=false; break;
+                case 'd': keys.d=false; break;
+                case 'ArrowUp': keys.up=false; break;
+                case 'ArrowDown': keys.down=false; break;
+                case 'ArrowLeft': keys.left=false; break;
+                case 'ArrowRight': keys.right=false; break;
+            }
+        });
+
+        // 统一移动：WASD / 方向键 都控制 mx, my
+        function updateMovement() {
+            if(keys.w || keys.up)    my += moveSpeed;
+            if(keys.s || keys.down)  my -= moveSpeed;
+            if(keys.a || keys.left)  mx -= moveSpeed;
+            if(keys.d || keys.right) mx += moveSpeed;
+        }
+
+        function resize2d() {
+            w=canvas.width=canvas.clientWidth;
+            h=canvas.height=canvas.clientHeight;
+            cx=w/2; cy=h/2;
+        }
+
+        // ============================
+        // 绘制：斜坐标系 + 路径
+        // ============================
+        function draw2d() {
+            ctx.clearRect(0,0,w,h);
+            let theta = getTheta(mx, my);
+
+            // 无限 X 轴
+            ctx.strokeStyle='#fff'; ctx.lineWidth=2;
+            ctx.beginPath();
+            ctx.moveTo(0, cy);
+            ctx.lineTo(w, cy);
+            ctx.stroke();
+
+            // 无限 Y 轴
+            let cx1 = cx - 5000 * Math.cos(theta);
+            let cy1 = cy + 5000 * Math.sin(theta);
+            let cx2 = cx + 5000 * Math.cos(theta);
+            let cy2 = cy - 5000 * Math.sin(theta);
+            ctx.beginPath();
+            ctx.moveTo(cx1, cy1);
+            ctx.lineTo(cx2, cy2);
+            ctx.stroke();
+
+            // X 刻度
+            ctx.strokeStyle='#0ff'; ctx.lineWidth=1;
+            for(let v=-5;v<=5;v+=0.5){
+                if(v===0) continue;
+                let sx = metricX(v);
+                let x = cx + sx * scale;
+                ctx.beginPath();
+                ctx.moveTo(x, 0);
+                ctx.lineTo(x, h);
+                ctx.stroke();
+            }
+
+            // Y 刻度
+            let perp = theta + Math.PI/2;
+            let dxPerp = Math.cos(perp);
+            let dyPerp = Math.sin(perp);
+            for(let v=-5;v<=5;v+=0.5){
+                if(v===0) continue;
+                let sy = metricY(v);
+                let py = cy - sy * scale;
+                let x0 = cx - dxPerp * 5000;
+                let y0 = py + dyPerp * 5000;
+                let x1 = cx + dxPerp * 5000;
+                let y1 = py - dyPerp * 5000;
+                ctx.beginPath();
+                ctx.moveTo(x0,y0);
+                ctx.lineTo(x1,y1);
+                ctx.stroke();
+            }
+
+            // --------------------------
+            // 红点：斜坐标正确位置
+            // --------------------------
+            let sX = metricX(mx);
+            let sY = metricY(my);
+            let px = cx + sX * scale + sY * scale * Math.cos(theta);
+            let py = cy - sY * scale * Math.sin(theta);
+
+            // --------------------------
+            // 仅在开启时 记录新点
+            // --------------------------
+            if(recordPath){
+                if(pathPoints.length === 0 || Math.hypot(px - pathPoints[pathPoints.length-1].x, py - pathPoints[pathPoints.length-1].y) > 2){
+                    pathPoints.push({x:px, y:py});
+                }
+            }
+
+            // --------------------------
+            // 永远显示已有路径
+            // --------------------------
+            if(pathPoints.length > 1){
+                ctx.strokeStyle = 'rgba(255,60,60,0.6)';
+                ctx.lineWidth = 3;
+                ctx.beginPath();
+                ctx.moveTo(pathPoints[0].x, pathPoints[0].y);
+                for(let p of pathPoints){
+                    ctx.lineTo(p.x, p.y);
+                }
+                ctx.stroke();
+            }
+
+            // 绘制红点
+            ctx.fillStyle='#f44';
+            ctx.beginPath(); ctx.arc(px,py,10,0,Math.PI*2); ctx.fill();
+        }
+
+        // ============================
+        // 滚轮缩放：不影响路径
+        // ============================
+        canvas.addEventListener('wheel',e=>{
+            e.preventDefault();
+            scale *= e.deltaY<0 ? 1.1 : 0.9;
+        });
+
+        // ============================
+        // 3D
+        // ============================
+        let scene,camera,renderer,controls,point,surface;
+
+        function init3d() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(60,1,0.1,100);
+            camera.position.set(5,7,9);
+            renderer = new THREE.WebGLRenderer({antialias:true});
+            const p3d = document.getElementById('panel3d');
+            p3d.appendChild(renderer.domElement);
+            controls = new THREE.OrbitControls(camera, renderer.domElement);
+            scene.add(new THREE.AxesHelper(6));
+            scene.add(new THREE.GridHelper(10,20,'#444','#333'));
+            point = new THREE.Mesh(new THREE.SphereGeometry(0.25),
+                new THREE.MeshBasicMaterial({color:0xff2244}));
+            scene.add(point);
+            rebuildSurface();
+            loop();
+        }
+
+        function rebuildSurface() {
+            if(surface) scene.remove(surface);
+            let geo = new THREE.PlaneGeometry(8,8,100,100);
+            let pos = geo.attributes.position;
+            for(let i=0;i<pos.count;i++){
+                let x=pos.getX(i), y=pos.getY(i);
+                pos.setZ(i, getZ(x,y));
+            }
+            geo.computeVertexNormals();
+            surface = new THREE.Mesh(geo,
+                new THREE.MeshNormalMaterial({transparent:true,opacity:0.85}));
+            scene.add(surface);
+        }
+
+        function updatePoint() {
+            point.position.set(mx, my, getZ(mx,my));
+        }
+
+        function loop() {
+            requestAnimationFrame(loop);
+            updateMovement(); // 统一移动
+            draw2d();
+            updatePoint();
+            controls.update();
+            renderer.render(scene,camera);
+        }
+
+        function setShape(idx) {
+            currentShape=idx;
+            rebuildSurface();
+        }
+
+        window.addEventListener('resize',()=>{
+            resize2d();
+            const p3d = document.getElementById('panel3d');
+            renderer.setSize(p3d.clientWidth, p3d.clientHeight);
+            camera.aspect = p3d.clientWidth/p3d.clientHeight;
+            camera.updateProjectionMatrix();
+        });
+
+        resize2d();
+        init3d();
+
+        setTimeout(()=>{
+            const p3d = document.getElementById('panel3d');
+            renderer.setSize(p3d.clientWidth,p3d.clientHeight);
+            camera.aspect=p3d.clientWidth/p3d.clientHeight;
+            camera.updateProjectionMatrix();
+        },50);
+    </script>
+</body></html>
